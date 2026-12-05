@@ -96,6 +96,50 @@ sys.exit(0 if d.get("stats",{}).get("late_cache_refreshes",0) >= 1 else 1)' \
   c "$base/admin/cache" | pp
   c "$base/admin/auth/state" | pp
 
+  step "7. 上架核查（一个域名 -> 多台网关，逐台核实队列）"
+  warn "预设本地网关映射（GATEWAY_MAP）与核查统计："
+  c "$base/admin/gateways" | pp
+  warn "登记演示域名：multi.gw=两台快网关 / slow.gw=一快一慢(2.5s) / unknown.gw=含未预设地址"
+  c -X PUT "$base/admin/auth/domains/multi.gw.campus.local" \
+    -H 'Content-Type: application/json' \
+    -d '{"addresses":["10.20.0.11","10.20.0.12"],"ttl":30,"delay":0}' > /dev/null
+  c -X PUT "$base/admin/auth/domains/slow.gw.campus.local" \
+    -H 'Content-Type: application/json' \
+    -d '{"addresses":["10.20.0.11","10.20.0.21"],"ttl":30,"delay":0}' > /dev/null
+  c -X PUT "$base/admin/auth/domains/unknown.gw.campus.local" \
+    -H 'Content-Type: application/json' \
+    -d '{"addresses":["10.20.0.11","10.99.0.1"],"ttl":30,"delay":0}' > /dev/null
+  ok "三个演示域名已登记"
+
+  warn "7a. 队列 a4-mono 两台网关都有 -> 期望 result=listable"
+  c -X POST "$base/v1/listing/check" -H 'Content-Type: application/json' \
+    -d '{"domain":"multi.gw.campus.local","queue":"a4-mono","timeout":5}' | pp
+
+  warn "7b. 队列错配：a4-color 只在 gateway-a -> 期望 not_listable，逐地址给出实际清单"
+  c -X POST "$base/v1/listing/check" -H 'Content-Type: application/json' \
+    -d '{"domain":"multi.gw.campus.local","queue":"a4-color","timeout":5}' | pp
+
+  warn "7c. unknown.gw 的 10.99.0.1 无预设网关 -> 期望该地址 unverified/gateway_not_preset"
+  c -X POST "$base/v1/listing/check" -H 'Content-Type: application/json' \
+    -d '{"domain":"unknown.gw.campus.local","queue":"a4-mono","timeout":5}' | pp
+
+  warn "7d. 并发核查：同一域名同时发 1.0s 短请求与 6.0s 长请求（慢网关 2.5s 才应答）"
+  c -X POST "$base/v1/listing/check" -H 'Content-Type: application/json' \
+    -d '{"domain":"slow.gw.campus.local","queue":"a4-mono","timeout":1.0}' \
+    > "$TMPDIR_RUN/short.json" &
+  local short_pid=$!
+  c -X POST "$base/v1/listing/check" -H 'Content-Type: application/json' \
+    -d '{"domain":"slow.gw.campus.local","queue":"a4-mono","timeout":6.0}' \
+    > "$TMPDIR_RUN/long.json" &
+  local long_pid=$!
+  wait "$short_pid" "$long_pid"
+  warn "短请求返回（慢网关应 unverified/check_timeout，整体不可上架）："
+  pp < "$TMPDIR_RUN/short.json"
+  warn "长请求返回（共享抓取未受短请求超时影响，两网关均确认 -> 可上架）："
+  pp < "$TMPDIR_RUN/long.json"
+  warn "核查统计（fetches_shared/caller_timeouts 应 >= 1，慢网关只被抓取一次）："
+  c "$base/admin/gateways" | pp
+
   ok "curl 演示完成。也可打开浏览器访问 $base/demo 使用交互式页面。"
 }
 

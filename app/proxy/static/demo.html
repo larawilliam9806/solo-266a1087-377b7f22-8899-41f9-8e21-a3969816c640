@@ -109,22 +109,51 @@
       <div class="hint">“撤名时回包仍在途”会：对 <code>revoke.inflight.campus.local</code> 发起 0.8s 超时查询（权威端延迟 2.2s 才回旧地址）→ 0.4s 时确认撤名 → 等待旧回包到达，验证它被纪元围栏丢弃、不入缓存；随后新查询得到 NXDOMAIN。</div>
       <div class="log" id="log"></div>
     </div>
+
+    <div class="card">
+      <h2>③ 上架核查 <span class="tag">一个域名 → 多台网关，逐台读取实际队列清单；全部确认才可上架</span></h2>
+      <div class="row">
+        <div style="flex:2">
+          <label>域名 domain</label>
+          <input id="lsDomain" value="multi.gw.campus.local" spellcheck="false">
+        </div>
+        <div style="flex:1.4">
+          <label>队列名 queue</label>
+          <input id="lsQueue" value="a4-mono" spellcheck="false">
+        </div>
+        <div>
+          <label>整轮上限（秒）</label>
+          <input id="lsTimeout" type="number" value="5" min="0.05" max="30" step="0.1">
+        </div>
+      </div>
+      <div class="btnrow">
+        <button id="lsBtn" onclick="doListingCheck()">核查上架</button>
+        <button class="secondary" onclick="listingSeed();doListingCheck('multi.gw.campus.local','a4-mono',5)">可上架</button>
+        <button class="secondary" onclick="listingSeed();doListingCheck('multi.gw.campus.local','a4-color',5)">队列错配</button>
+        <button class="secondary" onclick="listingSeed();doListingCheck('unknown.gw.campus.local','a4-mono',5)">未预设网关</button>
+        <button class="secondary" onclick="scenarioListingConcurrent()">并发：短1s + 长6s</button>
+      </div>
+      <div id="lsHead" style="margin-top:12px"></div>
+      <div id="lsTable" style="margin-top:8px"></div>
+      <pre class="result" id="lsResult">// 核查结果（含逐地址状态与原因）将显示在这里</pre>
+      <div id="gwBox" style="margin-top:10px"><div class="hint">预设网关映射与统计：点击“核查上架”后自动刷新 <code>GET /admin/gateways</code></div></div>
+    </div>
   </section>
 
   <section>
     <div class="card">
-      <h2>③ 代理缓存与计数 <button class="ghost" style="padding:4px 10px;font-size:12px" onclick="loadCache()">刷新</button></h2>
+      <h2>④ 代理缓存与计数 <button class="ghost" style="padding:4px 10px;font-size:12px" onclick="loadCache()">刷新</button></h2>
       <div id="cacheTable"><div class="hint">点击“刷新”加载 <code>GET /admin/cache</code></div></div>
       <div class="statgrid" id="statsGrid"></div>
     </div>
 
     <div class="card">
-      <h2>④ 权威端区状态 <button class="ghost" style="padding:4px 10px;font-size:12px" onclick="loadAuth()">刷新</button></h2>
+      <h2>⑤ 权威端区状态 <button class="ghost" style="padding:4px 10px;font-size:12px" onclick="loadAuth()">刷新</button></h2>
       <div id="authTable"><div class="hint">通过代理透传 <code>GET /admin/auth/state</code></div></div>
     </div>
 
     <div class="card">
-      <h2>⑤ 控制权威端 <span class="tag">延迟应答 / 增改域名 / 撤名</span></h2>
+      <h2>⑥ 控制权威端 <span class="tag">延迟应答 / 增改域名 / 撤名</span></h2>
       <label>域名</label>
       <input id="ctlDomain" value="demo.print.local" spellcheck="false">
       <div class="row">
@@ -288,6 +317,98 @@ async function ctlRevokeAuthOnly() {
   } catch (e) { log('权威撤名失败：' + e, 'bad'); }
 }
 
+// ---------------------------------------------------------------- listing checks
+const LS_DOMAINS = [
+  ['multi.gw.campus.local', ['10.20.0.11', '10.20.0.12']],
+  ['slow.gw.campus.local', ['10.20.0.11', '10.20.0.21']],
+  ['unknown.gw.campus.local', ['10.20.0.11', '10.99.0.1']],
+];
+async function listingSeed() {
+  for (const [d, ips] of LS_DOMAINS) {
+    await api(`/admin/auth/domains/${d}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ addresses: ips, ttl: 30, delay: 0 }) }).catch(() => {});
+  }
+  log('已登记上架核查演示域名 multi.gw / slow.gw / unknown.gw', 'dim');
+}
+
+function lsStatusBadge(c) {
+  const map = { has_queue: ['b-cache', '有此队列'], missing_queue: ['b-stale_fallback', '清单缺少'],
+                unverified: ['b-timeout', '未核实'] };
+  const [cls, txt] = map[c.status] || ['b-error', c.status];
+  return `<span class="badge ${cls}">${txt}</span>`;
+}
+
+function renderListing(r) {
+  const head = $('lsHead');
+  head.innerHTML = (r.listable
+      ? `<span class="badge b-cache">可上架 listable</span>`
+      : `<span class="badge ${r.result === 'resolve_failed' ? 'b-error' : 'b-timeout'}">${r.result === 'resolve_failed' ? '查址失败' : '不可上架'}</span>`) +
+    `<span class="pill">整轮上限 ${r.timeout_seconds}s</span><span class="pill">实际耗时 ${r.elapsed_seconds}s</span>` +
+    `<span class="pill">查址：${r.resolve.source || r.resolve.result}${r.resolve.reason ? ' / ' + r.resolve.reason : ''}</span>`;
+  if (r.checks && r.checks.length) {
+    const rows = r.checks.map(c => `<tr>
+      <td class="mono">${c.address}</td><td>${lsStatusBadge(c)}</td>
+      <td class="mono">${c.reason || '—'}</td>
+      <td class="mono">${c.queues ? c.queues.join(', ') : '—'}</td>
+      <td>${c.elapsed_seconds}s</td><td>${c.message}</td></tr>`).join('');
+    $('lsTable').innerHTML = `<table><thead><tr><th>地址</th><th>状态</th><th>原因</th><th>网关实际清单</th><th>耗时</th><th>说明</th></tr></thead>
+      <tbody>${rows}</tbody></table>`;
+  } else {
+    $('lsTable').innerHTML = `<div class="hint">${r.message}</div>`;
+  }
+  $('lsResult').textContent = JSON.stringify(r, null, 2);
+}
+
+async function doListingCheck(domain, queue, timeout) {
+  const d = domain || $('lsDomain').value.trim();
+  const q = queue || $('lsQueue').value.trim();
+  const t = timeout ?? parseFloat($('lsTimeout').value);
+  const btn = $('lsBtn'); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> 核查中';
+  $('lsResult').textContent = `POST /v1/listing/check {"domain":"${d}","queue":"${q}","timeout":${t}} ...`;
+  try {
+    const r = await api('/v1/listing/check', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ domain: d, queue: q, timeout: t }) });
+    renderListing(r);
+    log(`上架核查 ${d} 队列「${q}」：${r.result}（${r.message}）`, r.listable ? 'ok' : 'warn');
+    loadGateways();
+  } catch (e) {
+    $('lsHead').innerHTML = `<span class="badge b-error">请求失败</span>`;
+    $('lsResult').textContent = String(e);
+  } finally {
+    btn.disabled = false; btn.textContent = '核查上架';
+  }
+}
+
+async function scenarioListingConcurrent() {
+  await listingSeed();
+  const d = 'slow.gw.campus.local';
+  log('【并发核查】同一域名同时发 1.0s 短请求与 6.0s 长请求；慢网关 gateway-c 2.5s 才应答，同一网关只允许一个检查请求在途', 'info');
+  const shortP = api('/v1/listing/check', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ domain: d, queue: 'a4-mono', timeout: 1.0 }) });
+  const longP = api('/v1/listing/check', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ domain: d, queue: 'a4-mono', timeout: 6.0 }) });
+  const [short, long_] = await Promise.all([shortP, longP]);
+  const slowShort = short.checks.find(c => c.address === '10.20.0.21');
+  log(`短请求 ${short.elapsed_seconds}s 返回：${short.result}；慢网关 10.20.0.21 = ${slowShort?.status}/${slowShort?.reason}（到期带回已核实结果，其余未核实）`, 'warn');
+  log(`长请求 ${long_.elapsed_seconds}s 返回：${long_.result}；短请求结束未取消共享抓取，长请求继续核查成功`, long_.listable ? 'ok' : 'bad');
+  const gw = await api('/admin/gateways');
+  log(`代理统计：fetches_shared=${gw.stats.fetches_shared} caller_timeouts=${gw.stats.caller_timeouts}（慢网关全程只被抓取一次）`, 'info');
+  renderListing(long_); loadGateways();
+}
+
+async function loadGateways() {
+  try {
+    const g = await api('/admin/gateways');
+    const rows = Object.entries(g.gateways).map(([ip, url]) =>
+      `<tr><td class="mono">${ip}</td><td class="mono">${url}</td></tr>`).join('');
+    const s = g.stats, ls = g.listing_stats;
+    $('gwBox').innerHTML = `<table><thead><tr><th>A 记录地址</th><th>预设本地网关</th></tr></thead>
+      <tbody>${rows || '<tr><td colspan=2 class="hint">未配置 GATEWAY_MAP</td></tr>'}</tbody></table>
+      <div class="hint">抓取：启动 ${s.fetches_started} · 共享 ${s.fetches_shared} · 失败 ${s.fetch_failures} · 调用方超时 ${s.caller_timeouts} · 在途 [${g.in_flight.join(', ') || '无'}]；
+      核查：共 ${ls.listing_checks} 次（可上架 ${ls.listable} / 不可 ${ls.not_listable} / 查址失败 ${ls.resolve_failed}）</div>`;
+  } catch (e) { $('gwBox').innerHTML = `<div class="hint" style="color:var(--bad)">加载网关信息失败：${e}</div>`; }
+}
+
 // ---------------------------------------------------------------- scenarios
 async function scenarioSeed() {
   log('🌱 初始化演示区（经代理透传到权威端）…', 'info');
@@ -372,7 +493,7 @@ async function scenarioRevokeInFlight() {
 }
 
 // init
-checkHealth(); loadCache(); loadAuth();
+checkHealth(); loadCache(); loadAuth(); loadGateways();
 setInterval(checkHealth, 8000);
 setInterval(() => { if (!$('log').dataset.running) { loadCache(); loadAuth(); } }, 5000);
 </script>

@@ -9,6 +9,12 @@ Query API (the deliverable's core):
 Operations / demo support:
 * ``GET  /healthz``
 * ``GET  /`` and ``GET /demo``  interactive HTML demo
+* ``POST /v1/listing/check``    listing verification （上架核查）: resolve the
+                                domain inside the whole-round budget (fresh
+                                cache or authoritative answers only), then read
+                                each preset gateway's actual queue list and
+                                report per-address verdicts
+* ``GET  /admin/gateways``      preset gateway map + single-flight stats
 * ``GET  /admin/cache``         cache entries + revocation epochs + counters
 * ``DELETE /admin/cache/{d}``   purge one cached name
 * ``POST /admin/revoke/{d}``    coordinated revocation: tell the authoritative
@@ -35,8 +41,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from .admin_client import AuthAdminClient
+from .gateways import GatewayChecker, GatewayRegistry
+from .listing import ListingService
 from .resolver import Resolver
-from .schemas import DelayRequest, DomainUpsertRequest, QueryRequest
+from .schemas import DelayRequest, DomainUpsertRequest, ListingCheckRequest, QueryRequest
 from .validation import normalize_domain, validate_ip_list
 
 logging.basicConfig(
@@ -60,6 +68,7 @@ def create_app() -> FastAPI:
     dns_port = int(os.environ.get("AUTH_DNS_PORT", "5353"))
     auth_admin_url = os.environ.get("AUTH_ADMIN_URL", "http://127.0.0.1:8081")
     stale_window = _env_float("STALE_WINDOW_SECONDS", 30.0)
+    gateway_fetch_timeout = _env_float("GATEWAY_FETCH_TIMEOUT_SECONDS", 10.0)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -67,13 +76,22 @@ def create_app() -> FastAPI:
                             stale_window_seconds=stale_window)
         await resolver.start()
         admin = AuthAdminClient(auth_admin_url)
+        checker = GatewayChecker(
+            GatewayRegistry.from_env(),
+            fetch_timeout=gateway_fetch_timeout,
+        )
+        await checker.start()
         app.state.resolver = resolver
         app.state.admin = admin
-        logger.info("print-proxy ready: DNS=%s:%s admin=%s stale_window=%ss",
-                    dns_host, dns_port, auth_admin_url, stale_window)
+        app.state.checker = checker
+        app.state.listing = ListingService(resolver, checker)
+        logger.info("print-proxy ready: DNS=%s:%s admin=%s stale_window=%ss gateways=%s",
+                    dns_host, dns_port, auth_admin_url, stale_window,
+                    checker.registry.snapshot())
         try:
             yield
         finally:
+            await checker.aclose()
             await admin.aclose()
             await resolver.aclose()
 
@@ -97,12 +115,14 @@ def create_app() -> FastAPI:
     # ---------------------------------------------------------------- health
     @app.get("/healthz", tags=["ops"])
     async def healthz() -> dict[str, Any]:
+        checker: GatewayChecker | None = getattr(app.state, "checker", None)
         return {
             "status": "ok",
             "service": "print-proxy",
             "stale_window_seconds": stale_window,
             "authoritative_dns": f"{dns_host}:{dns_port}",
             "auth_admin": auth_admin_url,
+            "preset_gateways": len(checker.registry.snapshot()) if checker else 0,
         }
 
     # ---------------------------------------------------------------- demo UI
@@ -138,6 +158,30 @@ def create_app() -> FastAPI:
         refresh: bool = Query(default=False, description="跳过新鲜缓存强制查询"),
     ) -> dict[str, Any]:
         return await _query(domain, timeout, refresh)
+
+    # ------------------------------------------------------- listing check API
+    @app.post(
+        "/v1/listing/check",
+        tags=["listing"],
+        summary="上架核查：解析域名全部 A 记录并逐网关核实队列",
+    )
+    async def listing_check(body: ListingCheckRequest) -> dict[str, Any]:
+        try:
+            name = normalize_domain(body.domain)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        outcome = await app.state.listing.check(name, body.queue, body.timeout)
+        return outcome.to_dict()
+
+    @app.get("/admin/gateways", tags=["admin"],
+             summary="查看预设网关映射、在途抓取与核查统计")
+    async def gateways_view() -> dict[str, Any]:
+        checker: GatewayChecker = app.state.checker
+        listing: ListingService = app.state.listing
+        return {
+            **checker.stats_snapshot(),
+            "listing_stats": listing.stats_snapshot(),
+        }
 
     # ---------------------------------------------------------------- proxy ops
     @app.get("/admin/cache", tags=["admin"], summary="查看缓存、撤名纪元与计数")

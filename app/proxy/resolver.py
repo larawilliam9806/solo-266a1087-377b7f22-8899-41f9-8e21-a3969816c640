@@ -130,7 +130,11 @@ class Resolver:
 
     # ------------------------------------------------------------ main entry
     async def query(
-        self, domain: str, timeout: float, refresh: bool = False
+        self,
+        domain: str,
+        timeout: float,
+        refresh: bool = False,
+        allow_stale: bool = True,
     ) -> QueryOutcome:
         name = normalize_domain(domain)
         timeout = float(timeout)
@@ -169,10 +173,12 @@ class Resolver:
             # so the reader can still process the late reply below.
             await asyncio.wait_for(asyncio.shield(pending.future), timeout)
         except TimeoutError:
-            # Per-call timeout reached.  Only NOW may the stale window be used.
+            # Per-call timeout reached.  Only NOW may the stale window be used,
+            # and only for callers that allow it (listing verification does not:
+            # it may exclusively use unexpired cache or authoritative answers).
             pending.timed_out = True
             self.stats["call_timeouts"] += 1
-            stale = self.cache.get_stale(name, now=time.monotonic())
+            stale = self.cache.get_stale(name, now=time.monotonic()) if allow_stale else None
             if stale is not None:
                 self.stats["stale_fallbacks"] += 1
                 stale_age = round(stale.stale_age(), 3)
@@ -198,6 +204,9 @@ class Resolver:
                     stale_age_seconds=stale_age,
                     epoch=self.epochs.epoch(name),
                 )
+            no_stale_note = (
+                "；本次调用不允许使用过期缓存回退" if not allow_stale else ""
+            )
             return QueryOutcome(
                 domain=name,
                 result=RESULT_TIMEOUT,
@@ -206,7 +215,7 @@ class Resolver:
                 reason="dns_timeout",
                 message=(
                     f"权威端在 {timeout:.2f}s 内未应答，且没有过期不超过 "
-                    f"{self.cache.stale_window:.0f}s 的缓存地址可回退"
+                    f"{self.cache.stale_window:.0f}s 的缓存地址可回退{no_stale_note}"
                 ),
                 timeout_seconds=timeout,
                 elapsed_seconds=elapsed(),

@@ -54,3 +54,30 @@ def test_cache_admin_endpoint_shape():
         assert "entries" in body and "epochs" in body and "stats" in body
         assert body["entries"] == []
         assert body["stats"]["http_queries"] == 0
+
+
+def test_listing_check_validation():
+    with TestClient(app) as client:
+        r = client.post("/v1/listing/check",
+                        json={"domain": "bad domain!!", "queue": "a4", "timeout": 1})
+        assert r.status_code == 422
+        r = client.post("/v1/listing/check",
+                        json={"domain": "print.campus.local", "queue": "bad queue!", "timeout": 1})
+        assert r.status_code == 422
+        r = client.post("/v1/listing/check",
+                        json={"domain": "print.campus.local", "queue": "a4", "timeout": 0.01})
+        assert r.status_code == 422
+        r = client.post("/v1/listing/check",
+                        json={"domain": "print.campus.local", "timeout": 1})
+        assert r.status_code == 422  # queue is required
+
+
+def test_gateways_admin_endpoint_shape():
+    with TestClient(app) as client:
+        r = client.get("/admin/gateways")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["gateways"] == {}  # no GATEWAY_MAP in the test env
+        assert body["in_flight"] == []
+        assert "fetches_started" in body["stats"]
+        assert body["listing_stats"]["listing_checks"] == 0

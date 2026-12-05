@@ -34,6 +34,24 @@
       "addresses": ["10.50.0.31"],
       "ttl": 60,
       "delay_seconds": 2.2
+    },
+    {
+      "name": "multi.gw.campus.local",
+      "addresses": ["10.20.0.11", "10.20.0.12"],
+      "ttl": 30,
+      "comment": "上架核查：两台快速网关（gateway-a 有 a4-color，gateway-b 没有）"
+    },
+    {
+      "name": "slow.gw.campus.local",
+      "addresses": ["10.20.0.11", "10.20.0.21"],
+      "ttl": 30,
+      "comment": "上架核查：一台快速网关 + 一台慢网关（gateway-c 应答延迟 2.5s）"
+    },
+    {
+      "name": "unknown.gw.campus.local",
+      "addresses": ["10.20.0.11", "10.99.0.1"],
+      "ttl": 30,
+      "comment": "上架核查：10.99.0.1 未配置预设本地网关 -> 未核实"
     }
   ]
 }

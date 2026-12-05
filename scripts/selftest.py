@@ -19,7 +19,17 @@ Then exercises, with real UDP packets and real HTTP:
   9. revocation while a delayed old answer is in flight:
        - timed-out caller never gets the old address and it is never cached;
        - still-waiting caller receives a `revoked` failure, not addresses;
- 10. input validation and the demo page.
+ 10. input validation and the demo page;
+ 11. listing verification （上架核查） with three real gateway processes:
+       - all gateways confirm the queue -> listable;
+       - queue mismatch on one gateway -> not_listable with the actual lists;
+       - A record without a preset gateway -> unverified/gateway_not_preset;
+       - resolution inside the whole-round budget uses fresh cache or
+         authoritative answers only (stale fallback explicitly refused);
+       - concurrent checks time independently: the short call returns the
+         slow gateway as unverified while the long call — sharing the ONE
+         in-flight fetch to that gateway — still completes (single-flight
+         proven by the gateway's own max_concurrent counter).
 
 Usage:  python scripts/selftest.py
 Exit code is 0 only when every check passes.  A JSON report is written to
@@ -56,7 +66,22 @@ SEEDS: list[tuple[str, list[str], int, float]] = [
     ("concurrent.campus.local", ["10.40.0.9"], 60, 1.0),
     ("revoke.inflight.campus.local", ["10.50.0.31"], 60, 2.2),
     ("revoke.waiting.campus.local", ["10.51.0.44"], 60, 1.2),
+    # listing-verification domains （上架核查）
+    ("multi.gw.campus.local", ["10.20.0.11", "10.20.0.12"], 60, 0.0),
+    ("slow.gw.campus.local", ["10.20.0.11", "10.20.0.21"], 60, 0.0),
+    ("unknown.gw.campus.local", ["10.20.0.11", "10.99.0.1"], 60, 0.0),
+    ("stale.only.campus.local", ["10.20.0.11"], 1, 1.5),
 ]
+
+# Sample gateway processes: name -> (queues, response delay seconds).
+# Their loopback ports are chosen at runtime; the proxy learns the mapping
+# A-record-IP -> gateway URL via GATEWAY_MAP.
+GATEWAYS: dict[str, tuple[list[str], float]] = {
+    "gateway-a": (["a4-color", "a4-mono", "a3-mono"], 0.0),
+    "gateway-b": (["a4-mono", "labels"], 0.0),
+    "gateway-c": (["a4-mono"], 2.5),
+}
+GATEWAY_IPS = {"gateway-a": "10.20.0.11", "gateway-b": "10.20.0.12", "gateway-c": "10.20.0.21"}
 
 
 def free_tcp_port() -> int:
@@ -136,10 +161,12 @@ async def main() -> int:
     dns_port = free_udp_port()
     auth_admin_port = free_tcp_port()
     proxy_port = free_tcp_port()
+    gateway_ports = {name: free_tcp_port() for name in GATEWAYS}
     log_dir = Path(tempfile.mkdtemp(prefix="pp-selftest-"))
     auth_log = log_dir / "auth.log"
     proxy_log = log_dir / "proxy.log"
     print(f"== self-test ports: DNS/UDP={dns_port} auth-admin={auth_admin_port} proxy={proxy_port}")
+    print(f"== gateway ports: {gateway_ports}")
     print(f"== service logs: {log_dir}")
 
     base_env = os.environ.copy()
@@ -159,12 +186,17 @@ async def main() -> int:
         "LOG_LEVEL": "WARNING",
         "UVICORN_LOG_LEVEL": "warning",
     })
+    gateway_map = {
+        GATEWAY_IPS[name]: f"http://127.0.0.1:{gateway_ports[name]}" for name in GATEWAYS
+    }
     proxy_env = base_env.copy()
     proxy_env.update({
         "AUTH_DNS_HOST": "127.0.0.1",
         "AUTH_DNS_PORT": str(dns_port),
         "AUTH_ADMIN_URL": f"http://127.0.0.1:{auth_admin_port}",
         "STALE_WINDOW_SECONDS": "30",
+        "GATEWAY_MAP": json.dumps(gateway_map),
+        "GATEWAY_FETCH_TIMEOUT_SECONDS": "10",
         "LOG_LEVEL": "WARNING",
     })
 
@@ -179,6 +211,22 @@ async def main() -> int:
         cwd=str(ROOT), env=proxy_env,
         stdout=open(proxy_log, "wb"), stderr=subprocess.STDOUT,
     )
+    gateway_procs: list[subprocess.Popen] = []
+    for name, (queues, delay) in GATEWAYS.items():
+        gw_env = base_env.copy()
+        gw_env.update({
+            "GATEWAY_NAME": name,
+            "QUEUES": ",".join(queues),
+            "RESPONSE_DELAY_SECONDS": str(delay),
+            "HOST": "127.0.0.1",
+            "PORT": str(gateway_ports[name]),
+            "UVICORN_LOG_LEVEL": "warning",
+        })
+        gateway_procs.append(subprocess.Popen(
+            [sys.executable, "-m", "app.gateway.server"],
+            cwd=str(ROOT), env=gw_env,
+            stdout=open(log_dir / f"{name}.log", "wb"), stderr=subprocess.STDOUT,
+        ))
 
     try:
         if not await wait_http_ok(f"http://127.0.0.1:{auth_admin_port}/admin/health"):
@@ -188,6 +236,11 @@ async def main() -> int:
             print("!! proxy did not start. proxy log tail:\n" + tail(proxy_log))
             print("---- auth log ----\n" + tail(auth_log))
             return 2
+        for name in GATEWAYS:
+            if not await wait_http_ok(f"http://127.0.0.1:{gateway_ports[name]}/healthz"):
+                print(f"!! gateway {name} did not start. log tail:\n"
+                      + tail(log_dir / f"{name}.log"))
+                return 2
         print("== both services healthy\n")
 
         async with httpx.AsyncClient(
@@ -544,12 +597,191 @@ async def main() -> int:
                       r.status_code == 200 and "园区打印代理" in r.text,
                       f"status={r.status_code} bytes={len(r.content)}")
 
+            # ============================================== 11. listing checks
+            print("\n[11] listing verification （上架核查）")
+            gw_url = {name: f"http://127.0.0.1:{gateway_ports[name]}" for name in GATEWAYS}
+
+            async def gw_stats(name: str) -> dict[str, Any]:
+                async with httpx.AsyncClient(timeout=3.0) as raw:
+                    return (await raw.get(f"{gw_url[name]}/admin/state")).json()["stats"]
+
+            async def listing(domain: str, queue: str, timeout: float) -> dict[str, Any]:
+                resp = await client.post(
+                    "/v1/listing/check",
+                    json={"domain": domain, "queue": queue, "timeout": timeout},
+                )
+                assert resp.status_code == 200, resp.text
+                return resp.json()
+
+            def by_addr(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+                return {c["address"]: c for c in payload["checks"]}
+
+            # ---- 11a. every gateway has the queue -> listable
+            print("\n[11a] 全部网关确认有此队列 -> 可上架")
+            j = await listing("multi.gw.campus.local", "a4-mono", 5.0)
+            rec.check(
+                "可上架: result=listable 且 listable=true",
+                j.get("result") == "listable" and j.get("listable") is True,
+                json.dumps({k: j.get(k) for k in ("result", "message", "elapsed_seconds")}, ensure_ascii=False),
+            )
+            checks = by_addr(j)
+            rec.check(
+                "逐地址均为 has_queue（10.20.0.11/12）",
+                set(checks) == {"10.20.0.11", "10.20.0.12"}
+                and all(c["status"] == "has_queue" for c in checks.values()),
+                json.dumps(j.get("summary"), ensure_ascii=False),
+            )
+            rec.check(
+                "查址来源为权威应答（首次）",
+                j.get("resolve", {}).get("source") == "authoritative",
+                f"source={j.get('resolve', {}).get('source')}",
+            )
+            j = await listing("multi.gw.campus.local", "a4-mono", 5.0)
+            rec.check(
+                "第二次核查查址命中未过期缓存",
+                j.get("resolve", {}).get("source") == "cache" and j.get("listable") is True,
+                f"source={j.get('resolve', {}).get('source')}",
+            )
+
+            # ---- 11b. queue mismatch on one gateway -> not listable
+            print("\n[11b] 队列错配：一台网关清单缺少此队列 -> 不可上架")
+            j = await listing("multi.gw.campus.local", "a4-color", 5.0)
+            checks = by_addr(j)
+            rec.check(
+                "队列错配: result=not_listable 且 listable=false",
+                j.get("result") == "not_listable" and j.get("listable") is False,
+                json.dumps({k: j.get(k) for k in ("result", "message")}, ensure_ascii=False),
+            )
+            rec.check(
+                "gateway-a 有此队列 / gateway-b 清单缺少此队列",
+                checks["10.20.0.11"]["status"] == "has_queue"
+                and checks["10.20.0.12"]["status"] == "missing_queue"
+                and checks["10.20.0.12"]["reason"] == "queue_not_in_list",
+                json.dumps([{k: c[k] for k in ("address", "status", "reason")} for c in j["checks"]],
+                           ensure_ascii=False),
+            )
+            rec.check(
+                "错配地址报告网关实际返回的队列清单",
+                checks["10.20.0.12"]["queues"] == ["a4-mono", "labels"]
+                and checks["10.20.0.12"]["queue_found"] is False,
+                f"queues={checks['10.20.0.12'].get('queues')}",
+            )
+
+            # ---- 11c. address without preset gateway -> unverified
+            print("\n[11c] 无预设网关的地址 -> 未核实")
+            j = await listing("unknown.gw.campus.local", "a4-mono", 5.0)
+            checks = by_addr(j)
+            rec.check(
+                "未预设网关地址: unverified / gateway_not_preset，整体不可上架",
+                j.get("listable") is False
+                and checks["10.99.0.1"]["status"] == "unverified"
+                and checks["10.99.0.1"]["reason"] == "gateway_not_preset"
+                and checks["10.20.0.11"]["status"] == "has_queue",
+                json.dumps([{k: c[k] for k in ("address", "status", "reason")} for c in j["checks"]],
+                           ensure_ascii=False),
+            )
+
+            # ---- 11d. resolve inside budget; stale fallback refused
+            print("\n[11d] 查址只用未过期缓存或权威应答（拒绝陈旧回退）")
+            d_stale = "stale.only.campus.local"
+            warm = await client.get(f"/v1/a/{d_stale}", params={"timeout": 3})
+            rec.check("预置查询成功（权威延迟 1.5s）",
+                      warm.json().get("source") == "authoritative", warm.json().get("source"))
+            await asyncio.sleep(1.3)  # ttl=1 expires; entry now stale ~0.3s (<=30s window)
+            a_before = (await gw_stats("gateway-a"))["queue_list_requests"]
+            t0 = time.monotonic()
+            j = await listing(d_stale, "a4-mono", 0.4)
+            dt = time.monotonic() - t0
+            rec.check(
+                "查址超时 -> resolve_failed / dns_timeout，无逐地址结果",
+                j.get("result") == "resolve_failed" and j.get("listable") is False
+                and j.get("resolve", {}).get("reason") == "dns_timeout"
+                and j.get("checks") == [],
+                json.dumps({k: j.get(k) for k in ("result", "resolve", "message")}, ensure_ascii=False)[:300],
+            )
+            rec.check("查址失败按 0.4s 预算返回", 0.35 <= dt < 1.0, f"wall={dt:.3f}s")
+            a_after = (await gw_stats("gateway-a"))["queue_list_requests"]
+            rec.check("查址失败时不接触任何网关", a_after == a_before,
+                      f"gateway-a requests {a_before} -> {a_after}")
+            # Contrast: the plain query API MAY use the same stale entry.
+            resp = await client.get(f"/v1/a/{d_stale}", params={"timeout": 0.4})
+            jq = resp.json()
+            rec.check(
+                "对照：普通查询接口在同一时刻允许 stale_fallback",
+                jq.get("source") == "stale_fallback" and jq.get("answers") == ["10.20.0.11"],
+                f"source={jq.get('source')} stale_age={jq.get('stale_age_seconds')}",
+            )
+
+            # ---- 11e. concurrent checks: independent budgets + single-flight
+            print("\n[11e] 并发核查各自计时 + 同一网关单请求在途")
+            d_slow = "slow.gw.campus.local"
+            t0 = time.monotonic()
+            short_task = asyncio.create_task(listing(d_slow, "a4-mono", 1.0))
+            long_task = asyncio.create_task(listing(d_slow, "a4-mono", 6.0))
+            j_short, j_long = await asyncio.gather(short_task, long_task)
+            total = time.monotonic() - t0
+
+            checks = by_addr(j_short)
+            rec.check(
+                "短请求(1.0s)到期: 快网关已核实、慢网关未核实(check_timeout)",
+                j_short.get("listable") is False
+                and checks["10.20.0.11"]["status"] == "has_queue"
+                and checks["10.20.0.21"]["status"] == "unverified"
+                and checks["10.20.0.21"]["reason"] == "check_timeout",
+                json.dumps([{k: c[k] for k in ("address", "status", "reason")} for c in j_short["checks"]],
+                           ensure_ascii=False),
+            )
+            rec.check(
+                "短请求按自己的 1.0s 预算返回",
+                0.9 <= j_short.get("elapsed_seconds", 0) < 1.9,
+                f"elapsed={j_short.get('elapsed_seconds')}",
+            )
+            rec.check(
+                "长请求(6.0s)等到共享抓取结果：两网关均确认 -> 可上架",
+                j_long.get("result") == "listable" and j_long.get("listable") is True
+                and all(c["status"] == "has_queue" for c in j_long["checks"]),
+                json.dumps({k: j_long.get(k) for k in ("result", "elapsed_seconds", "summary")},
+                           ensure_ascii=False),
+            )
+            rec.check(
+                "长请求在慢网关 2.5s 延迟后返回（短请求结束未取消共享抓取）",
+                2.3 <= j_long.get("elapsed_seconds", 0) < 4.5 and total < 5.0,
+                f"elapsed={j_long.get('elapsed_seconds')} total={total:.3f}",
+            )
+            c_stats = await gw_stats("gateway-c")
+            rec.check(
+                "慢网关全程只收到 1 个清单请求且最大并发为 1（单请求在途）",
+                c_stats["queue_list_requests"] == 1 and c_stats["max_concurrent"] == 1,
+                f"stats={c_stats}",
+            )
+            gw_view = (await client.get("/admin/gateways")).json()
+            rec.check(
+                "代理统计：共享抓取与调用方超时计数正确",
+                gw_view["stats"]["fetches_shared"] >= 1
+                and gw_view["stats"]["caller_timeouts"] >= 1
+                and gw_view["listing_stats"]["listing_checks"] >= 7,
+                json.dumps({**gw_view["stats"], **gw_view["listing_stats"]}, ensure_ascii=False),
+            )
+
+            # ---- 11f. listing validation
+            print("\n[11f] 上架核查参数校验")
+            r = await client.post("/v1/listing/check",
+                                  json={"domain": "multi.gw.campus.local", "queue": "bad queue!",
+                                        "timeout": 1})
+            rec.check("非法队列名 -> 422", r.status_code == 422, f"status={r.status_code}")
+            r = await client.post("/v1/listing/check",
+                                  json={"domain": "multi.gw.campus.local", "timeout": 1})
+            rec.check("缺少队列名 -> 422", r.status_code == 422, f"status={r.status_code}")
+            r = await client.post("/v1/listing/check",
+                                  json={"domain": "bad domain!!", "queue": "a4", "timeout": 1})
+            rec.check("非法域名 -> 422", r.status_code == 422, f"status={r.status_code}")
+
     finally:
         print("\n== shutting down services")
-        for proc in (proxy_proc, auth_proc):
+        for proc in (proxy_proc, auth_proc, *gateway_procs):
             proc.terminate()
         deadline = time.monotonic() + 8
-        for proc in (proxy_proc, auth_proc):
+        for proc in (proxy_proc, auth_proc, *gateway_procs):
             remaining = max(0.1, deadline - time.monotonic())
             try:
                 proc.wait(timeout=remaining)
@@ -560,7 +792,8 @@ async def main() -> int:
     report = {
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "python": sys.version.split()[0],
-        "ports": {"dns_udp": dns_port, "auth_admin": auth_admin_port, "proxy": proxy_port},
+        "ports": {"dns_udp": dns_port, "auth_admin": auth_admin_port, "proxy": proxy_port,
+                  "gateways": gateway_ports},
         "log_dir": str(log_dir),
         "passed": rec.passed,
         "failed": rec.failed,

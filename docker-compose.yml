@@ -47,11 +47,21 @@ services:
       AUTH_DNS_PORT: "5353"
       AUTH_ADMIN_URL: "http://auth-dns:8081"
       STALE_WINDOW_SECONDS: "30"
+      # Preset local gateways for listing verification （上架核查）: the proxy
+      # only dials these; A records pointing elsewhere come back "unverified".
+      GATEWAY_MAP: '{"10.20.0.11":"http://gateway-a:9000","10.20.0.12":"http://gateway-b:9000","10.20.0.21":"http://gateway-c:9000"}'
+      GATEWAY_FETCH_TIMEOUT_SECONDS: "10"
       LOG_LEVEL: "INFO"
     ports:
       - "8080:8080"
     depends_on:
       auth-dns:
+        condition: service_healthy
+      gateway-a:
+        condition: service_healthy
+      gateway-b:
+        condition: service_healthy
+      gateway-c:
         condition: service_healthy
     healthcheck:
       test:
@@ -59,6 +69,82 @@ services:
         - python
         - -c
         - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).status == 200 else 1)"
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 3s
+    restart: unless-stopped
+
+  # ------------------------------------------------------------ sample gateways
+  # Three preset local print gateways.  Each serves its actual queue list on
+  # GET /queues; gateway-c answers slowly (2.5s) to exercise per-call budgets,
+  # per-gateway single-flight and concurrent-check timeouts.
+  gateway-a:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: campus-print-dns-proxy:latest
+    container_name: campus-print-gateway-a
+    command: ["python", "-m", "app.gateway.server"]
+    environment:
+      GATEWAY_NAME: "gateway-a"
+      QUEUES: "a4-color,a4-mono,a3-mono"
+      RESPONSE_DELAY_SECONDS: "0"
+      PORT: "9000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9000/healthz', timeout=3).status == 200 else 1)"
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 3s
+    restart: unless-stopped
+
+  gateway-b:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: campus-print-dns-proxy:latest
+    container_name: campus-print-gateway-b
+    command: ["python", "-m", "app.gateway.server"]
+    environment:
+      GATEWAY_NAME: "gateway-b"
+      QUEUES: "a4-mono,labels"
+      RESPONSE_DELAY_SECONDS: "0"
+      PORT: "9000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9000/healthz', timeout=3).status == 200 else 1)"
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 3s
+    restart: unless-stopped
+
+  gateway-c:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: campus-print-dns-proxy:latest
+    container_name: campus-print-gateway-c
+    command: ["python", "-m", "app.gateway.server"]
+    environment:
+      GATEWAY_NAME: "gateway-c"
+      QUEUES: "a4-mono"
+      RESPONSE_DELAY_SECONDS: "2.5"
+      PORT: "9000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9000/healthz', timeout=3).status == 200 else 1)"
       interval: 5s
       timeout: 4s
       retries: 12
